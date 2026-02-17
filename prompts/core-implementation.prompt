@@ -1,0 +1,123 @@
+You are a senior full-stack engineer. Implement a configurable FDC3 context discovery + monitoring system for an interop.io io.Connect / FDC3 Shared Data Context environment.
+
+GOALS
+1) Discover context types dynamically as they are published/broadcast.
+2) Ignore system contexts: any context where the context type (context.type) starts with "_" must be ignored. If the platform exposes a separate context “name/topic/channel” string, also ignore when that begins with "_".
+3) When a NEW (previously unseen) context type is observed, the frontend must show a prominent “new context observed” flag/badge so the user can inspect it and decide whether to approve monitoring.
+4) The solution must be configurable and able to infer/discover object schemas for proprietary context types by sampling observed JSON payloads.
+5) Only APPROVED context types are actively monitored/stored for later pattern detection; NEW types are only sampled for inspection.
+6) Provide a clean adapter interface so we can run with a Mock adapter in dev and swap to a real io.Connect/FDC3 adapter later.
+
+TECH STACK
+- Backend: Node.js + TypeScript, Express, ws (WebSocket), SQLite (better-sqlite3 or sqlite3), zod for validation.
+- Frontend: React + TypeScript + MUI, react-router, and a simple JSON viewer component.
+- Monorepo with /server and /client folders. Use Vite for client.
+- io.Connect Browser reacthooks to be used to subscribe to contexts , https://docs.interop.io/browser/capabilities/home-app/overview/index.html
+
+INPUT DATA
+There is a JSON file in contextShemas fdc3-data-parts.json containing example FDC3 contexts like fdc3.instrument, fdc3.order, fdc3.trade, etc. Use this as seed examples for the Mock adapter and for initial UI demo.
+
+FUNCTIONAL REQUIREMENTS (BACKEND)
+A) Define an adapter interface:
+   interface Fdc3ContextAdapter {
+     start(onEvent: (evt: ObservedContextEvent) => void): Promise<void>;
+     stop(): Promise<void>;
+   }
+   type ObservedContextEvent = { ts: number; type: string; payload: any; sourceApp?: string; topicName?: string };
+
+B) Implement MockFdc3Adapter:
+   - Reads /mnt/data/fdc3-data-parts.json at startup
+   - Emits one random context every 700–1500ms
+   - Occasionally emits a proprietary context type like "org.example.superTrade" and modifies payload shape over time to demonstrate schema change
+   - Also occasionally emits a system context like "_system.heartbeat" which must be ignored by the pipeline
+
+C) Implement RegistryService with SQLite persistence.
+Tables:
+- context_type_registry(type PK, status, first_seen_ts, last_seen_ts, seen_count, last_schema_hash, schema_version, source_apps_json)
+- context_samples(id PK, type, ts, payload_json, source_app, schema_hash)
+- context_schema_versions(id PK, type, schema_version, schema_hash, schema_json, diff_from_prev_json, created_ts)
+- observed_events(id PK, type, ts, payload_json, source_app) [only for APPROVED types; optional but implement if time]
+
+D) New type detection:
+- If evt.type not in registry and evt.type does not start with "_" => create entry with status=NEW, seen_count=1, first/last seen timestamps. Store sample (bounded, N=20).
+- If evt.type exists:
+  - Update last_seen_ts, seen_count++, add sourceApp to set
+  - Store sample (bounded) for NEW or APPROVED types
+- Bounded samples: after insert, delete oldest samples beyond N per type.
+
+E) Schema inference:
+- Infer a schema tree from up to the last N samples for that type.
+- Represent schema nodes as:
+  primitive(types: string[]), object(properties map, required string[]), array(items node).
+- Required fields: present in >= 90% of samples by default (configurable).
+- Create schema fingerprint hash:
+  - flatten to sorted list of entries like "path=product.instrument.id.ticker type=string" including array markers "[]"
+  - sha256 hash of joined lines
+- Store schema versions:
+  - When schema hash differs from registry.last_schema_hash:
+    - schema_version++
+    - write row to context_schema_versions with schema_json and diff_from_prev_json
+    - update registry.last_schema_hash
+- Schema diff:
+  - Compare previous flattened set vs new:
+    - addedPaths, removedPaths, changedTypePaths
+  - Store diff JSON and provide a short diffSummary for websocket notifications.
+
+F) Ignore underscores:
+- Ignore any event where evt.type begins with "_".
+- If evt.topicName is provided, also ignore if it begins with "_".
+
+G) WebSocket events:
+- When new type created: send {event:"registry:newType", data:{type, firstSeenTs}}
+- When schema changes: send {event:"registry:schemaChanged", data:{type, schemaVersion, diffSummary}}
+- Send updated counts periodically or on changes: {event:"registry:counts", data:{newCount, approvedCount, ignoredCount}}
+
+H) REST API:
+- GET /api/context-types?status=NEW|APPROVED|IGNORED|ALL
+- GET /api/context-types/:type  => registry entry + latest schema + last 5–20 samples
+- POST /api/context-types/:type/approve  => set status=APPROVED
+- POST /api/context-types/:type/ignore   => set status=IGNORED
+- GET /api/context-types/:type/schemas   => schema version history
+- GET /api/health
+
+FUNCTIONAL REQUIREMENTS (FRONTEND)
+1) MUI AppBar with a “Contexts” button + Badge showing NEW count.
+2) Clicking opens a Drawer listing NEW context types:
+   - type, firstSeen, lastSeen, seenCount, schemaVersion indicator.
+3) Selecting a type opens an Inspector page:
+   - Tabs:
+     a) Samples: JSON viewer with selectable samples
+     b) Schema: tree view of inferred schema with required fields marked
+     c) History: schema versions with diffs
+   - Actions: Approve / Ignore (calls REST, updates UI)
+4) Observed Contexts page (APPROVED):
+   - table of approved types with lastSeen, seenCount, schemaVersion, schema-changed highlight
+
+NON-FUNCTIONAL / QUALITY
+- TypeScript everywhere, strict mode.
+- Validate API payloads with zod.
+- Don’t crash on weird JSON; schema inference must handle nulls, arrays, mixed types.
+- Keep memory bounded (samples, event retention).
+- Provide clear README with run instructions.
+- Include a config file (server/config.json) with thresholds:
+  - sampleLimitPerType (default 20)
+  - requiredFieldThreshold (default 0.9)
+  - schemaRecomputeMinIntervalMs (default 2000)
+
+DELIVERABLES
+- Working monorepo with /server and /client.
+- Server starts Mock adapter by default; include a stub RealIoConnectAdapter file with TODOs.
+- UI demonstrates new-context discovery, inspection, and approve/ignore flows.
+- WebSocket live updates for badge counts and “new context observed” flag.
+
+IMPLEMENTATION NOTES
+- Use Express + ws; one HTTP server for both.
+- Use SQLite for persistence; keep DB in server/data/app.db.
+- For JSON viewer, use a lightweight component or a simple preformatted <pre> with syntax highlighting optional.
+- Ensure URL encoding for context types in routes; support types containing dots.
+
+ACCEPTANCE CRITERIA
+- If Mock emits "_system.heartbeat", it never appears in UI or DB.
+- When Mock emits a brand-new proprietary type, UI badge increments immediately and Drawer shows it.
+- User can inspect samples + schema then click Approve; it moves to Observed list.
+- If Mock changes payload shape for an approved type, schema version increments and UI shows schema-changed alert and history diff.

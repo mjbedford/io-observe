@@ -1,0 +1,9 @@
+{
+  "sampleLimitPerType": 20,
+  "requiredFieldThreshold": 0.9,
+  "schemaRecomputeMinIntervalMs": 2000,
+  "port": 3001,
+  "mockEmitIntervalMinMs": 700,
+  "mockEmitIntervalMaxMs": 1500,
+  "mockAdapter": false
+}

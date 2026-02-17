@@ -1,0 +1,216 @@
+You are a senior backend engineer implementing the “detectors” layer for the existing FDC3 context discovery/monitoring system (Node.js + TypeScript). The discovery/registry + schema inference already exist. Now implement configurable detectors for transaction flow, user/app flow, and compliance/conformance.
+
+GOALS
+1) For APPROVED context types only, evaluate detectors on each observed event and on rolling windows.
+2) Produce structured “findings” with evidence that can be shown in the UI and optionally published back into SDC as a context (future).
+3) Keep the system configurable per organization and per context type, since many firms use proprietary schemas.
+
+INPUTS / EXISTING COMPONENTS
+- ObservedContextEvent: { ts:number; type:string; payload:any; sourceApp?:string; topicName?:string }
+- RegistryService: can tell if a context type is APPROVED and provides inferred schema + sample payloads.
+- Storage: SQLite tables exist. You may add new tables for findings and per-entity state.
+- WebSocket exists for notifying the frontend.
+
+DETECTOR FRAMEWORK REQUIREMENTS
+A) Implement a detector pipeline:
+   interface Detector {
+     id: string;
+     name: string;
+     appliesTo: (ctxType: string) => boolean;
+     onEvent?: (evt: CanonicalEvent, state: DetectorState, cfg: DetectorConfig) => Finding[];
+     onInterval?: (nowTs: number, state: DetectorState, cfg: DetectorConfig) => Finding[];
+   }
+
+B) Canonicalize events before detectors run:
+   - Build CanonicalEvent by extracting commonly needed fields via configurable JSONPath-like selectors:
+     type CanonicalEvent = {
+       ts:number;
+       ctxType:string;
+       sourceApp?:string;
+       user?: { id?:string; name?:string };
+       entityIds: Record<string,string>;   // e.g. { orderId:"O-1", tradeId:"T-9", accountId:"A-7" }
+       instrument?: { id?:string; ticker?:string; isin?:string; ric?:string; cusip?:string };
+       account?: { id?:string; name?:string };
+       status?: string;
+       quantity?: number;
+       price?: number;
+       side?: string;
+       correlationId: string;             // computed (see below)
+       raw: any;
+     }
+
+   - CorrelationId strategy:
+     1) If orderId exists -> "order:<orderId>"
+     2) else if tradeId exists -> "trade:<tradeId>"
+     3) else if positionId exists -> "position:<positionId>"
+     4) else derived -> hash(accountId|instrumentId|side|qty|timeBucket5m)
+   - Put derivedCorrelation=true in CanonicalEvent if derived.
+
+C) Configuration:
+   - Add server/detectors.config.json
+   - Must support:
+     - global settings (window sizes, thresholds)
+     - per-context-type overrides
+     - field extraction mappings per context type (selectors)
+     - compliance rules per context type
+     - allowlist/denylist of detectors per context type
+
+   Example config shape:
+   {
+     "global": {
+       "rollingWindowMinutes": 30,
+       "staleTransactionMinutes": 10,
+       "schemaChangeAutoPauseMonitoring": false
+     },
+     "mappings": {
+       "fdc3.order": {
+         "orderId": "$.id" or "$.orderId",
+         "accountId": "$.account.id" or "$.accountId",
+         "instrumentId": "$.product.instrument.id" or "$.instrument.id",
+         "status": "$.status",
+         "quantity": "$.quantity",
+         "side": "$.side",
+         "userId": "$.meta.userId",
+         "userName": "$.meta.userName"
+       },
+       "fdc3.trade": { ... },
+       "org.example.superTrade": { ... }
+     },
+     "compliance": {
+       "fdc3.order": {
+         "requiredFields": ["id","status","product.instrument.id"],
+         "forbiddenPaths": ["customerName", "client.name", "ssn", "dob"],
+         "allowedStatusTransitions": { "CREATED":["VALIDATED","CANCELLED"], ... },
+         "mustHaveEventBefore": { "RELEASED":["VALIDATED"], "FILLED":["ACKED"] }
+       }
+     }
+   }
+
+   NOTES:
+   - Implement a minimal JSONPath-ish accessor for paths like "$.a.b[0].c" and "$.a.b" (no full JSONPath required).
+   - Support fallbacks: mapping value may be an array of paths; pick first that exists.
+
+D) Findings output:
+   type Finding = {
+     findingId: string;           // uuid
+     ts: number;
+     severity: "low"|"medium"|"high";
+     ctxType: string;
+     correlationId: string;
+     entityRefs: string[];        // like ["order:O-1","trade:T-2","account:A-9"]
+     detectorId: string;
+     title: string;
+     description: string;
+     evidence: Array<{ ts?:number; note?:string; path?:string; value?:any; ctxType?:string }>;
+     recommendedAction?: string;
+     tags?: string[];
+   }
+
+   - Persist findings to SQLite:
+     findings(id PK, ts, severity, ctx_type, correlation_id, detector_id, title, description, evidence_json, recommended_action, tags_json)
+   - WebSocket notify frontend on new finding:
+     { event:"detectors:finding", data:{ findingSummary... } }
+
+E) State management:
+   - Maintain DetectorState in-memory + persist important bits to DB so restarts don’t lose everything:
+     - lastSeen per correlationId
+     - lastStatus per entityId
+     - per-correlation rolling timeline (bounded) for last N minutes
+   - Add tables as needed:
+     correlation_state(correlation_id PK, last_seen_ts, first_seen_ts, last_ctx_types_json, last_entity_refs_json, last_status_json)
+     correlation_events(id PK, correlation_id, ts, ctx_type, payload_json, source_app) with retention (delete older than window)
+   - Only store correlation events for APPROVED context types.
+
+IMPLEMENT THESE DETECTORS (MVP SET)
+
+1) COMPLIANCE: Forbidden field / PII leakage detector
+   - For each approved event, scan payload keys/paths against forbiddenPaths list (case-insensitive).
+   - If present, emit HIGH severity finding:
+     title: "Forbidden field published in context"
+     evidence includes offending path + value (redact if configured).
+   - Provide config for redaction: show only last 4 chars for strings over length 8, or hash.
+
+2) COMPLIANCE: Required fields missing
+   - Use requiredFields list (paths). For each missing required field, emit MEDIUM finding.
+   - Group missing fields into one finding per event.
+
+3) CONFORMANCE: Status transition violation (FSM)
+   - For context types with allowedStatusTransitions:
+     - Track lastStatus per entityId (e.g., orderId).
+     - When status changes, verify new status is allowed from previous; else emit HIGH finding.
+     - Evidence: previous status, new status, event ts, entity id.
+
+4) CONFORMANCE: Must-have step before another step
+   - For mustHaveEventBefore:
+     - Example: RELEASED must have VALIDATED earlier in same correlationId timeline.
+     - If not found within a configurable lookback (default 24h or correlation lifetime), emit HIGH finding.
+
+5) FLOW: Missing downstream artifact (Order FILLED but no Trade)
+   - Config:
+     - link rule: when ctxType==fdc3.order and status in ["FILLED","EXECUTED"], require at least one fdc3.trade event with same correlationId within X seconds (default 120s).
+   - Implement by:
+     - on seeing order FILLED, schedule a delayed check (or track pending checks and evaluate in onInterval).
+   - Emit HIGH finding if trade absent after deadline.
+
+6) FLOW: Stalled transaction
+   - If a correlationId has not advanced for staleTransactionMinutes since lastSeen, emit MEDIUM finding.
+   - “Advanced” can be:
+     - new event in timeline, or
+     - status change for main entity (order)
+   - Deduplicate: don’t spam; emit at most once per correlation per stale window (e.g. once per 30 mins).
+
+7) USER/APP FLOW: Unusual burst / churn
+   - Track per userId + ctxType counts in rolling window (e.g. 10 minutes).
+   - If count exceeds threshold (configurable), emit LOW/MEDIUM finding:
+     "Unusually high activity rate"
+   - Evidence: userId, count, window
+
+8) INTEGRATION: Out-of-order sequences (simple)
+   - For fdc3.order statuses, if ACKED appears before RELEASED for same orderId correlation, emit MEDIUM finding.
+
+DETECTOR ORCHESTRATION
+- Create DetectorEngine that:
+  - Receives ObservedContextEvent
+  - Checks registry status; ignore if not APPROVED
+  - Canonicalizes using mappings config
+  - Stores correlation event in DB
+  - Updates in-memory correlation state
+  - Runs onEvent detectors
+  - Periodically (every 10s) runs onInterval detectors (stale checks, pending downstream checks)
+  - Emits findings
+
+TESTING
+- Add unit tests for:
+  - JSON path accessor
+  - correlationId derivation
+  - schema-agnostic forbidden path scanning
+  - FSM status transition logic
+  - missing trade after filled logic
+- Add an integration test using Mock adapter that triggers at least:
+  - forbidden field finding
+  - status transition violation
+  - missing trade after filled
+
+UI HOOKS (minimal for now)
+- Ensure websocket emits “detectors:finding”
+- Add REST:
+  - GET /api/findings?sinceTs=...&severity=...&ctxType=...
+  - GET /api/findings/:id
+
+IMPLEMENTATION NOTES
+- Keep detectors pure and deterministic; avoid any LLM usage in this stage.
+- Ensure findings are deduplicated:
+  - compute a dedupe key: detectorId + correlationId + title + (optional offending path)
+  - avoid emitting identical finding within 5 minutes (configurable).
+
+DELIVERABLES
+- DetectorEngine + detector implementations
+- detectors.config.json + sample mappings for fdc3.order and fdc3.trade based on typical FDC3 structures
+- New DB tables for findings and correlation state/events
+- Tests and updated README
+
+ACCEPTANCE CRITERIA
+- With approved fdc3.order and fdc3.trade contexts, when an order reaches FILLED without a trade within 120s, a HIGH severity finding appears.
+- If a payload contains customerName (or other forbidden path), it produces a HIGH finding.
+- Status transition violations are detected and recorded with evidence.
+- Findings are persisted, queryable via REST, and pushed via websocket.
